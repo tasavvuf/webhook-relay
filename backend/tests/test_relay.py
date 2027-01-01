@@ -460,3 +460,45 @@ async def test_database_outage(test_env, caplog, slow):
                 assert response.status_code == 503
                 assert response.json() == {"status": "unavailable"}
     assert "sensitive database detail" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_signed_duplicate_after_transient_failure(test_env):
+    client, _ = test_env
+    ep = (
+        await client.post(
+            "/api/endpoints",
+            json={
+                "name": "Signed",
+                "target_url": "https://target.invalid/receiver",
+            },
+        )
+    ).json()
+    url = f"/api/ingest/{ep['slug']}"
+    body = b'{"order":123}'
+    headers = {
+        "X-Webhook-Signature": compute_hmac_signature(ep["signing_secret"], body),
+        "X-Idempotency-Key": "same",
+    }
+    attempts = []
+
+    def target(request):
+        attempts.append(request.headers["X-Relay-Event-ID"])
+        if len(attempts) == 1:
+            raise httpx.ConnectError("offline", request=request)
+        return httpx.Response(204)
+
+    with _patch_worker_transport(target), patch("app.worker.asyncio.sleep") as sleep:
+        accepted = await client.post(url, content=body, headers=headers)
+        duplicate = await client.post(url, content=body, headers=headers)
+        tampered = await client.post(url, content=body + b" ", headers=headers)
+
+    assert accepted.status_code == 202
+    event_id = accepted.json()["event_id"]
+    assert duplicate.json() == {"event_id": event_id, "status": "duplicate_ignored"}
+    assert tampered.status_code == 401  # Verify the exact bytes before deduplication.
+    assert attempts == [event_id, event_id]
+    sleep.assert_awaited_once_with(2.0)
+    detail = (await client.get(f"/api/events/{event_id}")).json()
+    assert detail["status"] == "delivered" and detail["attempts"] == 2
+    assert detail["error_message"] is None

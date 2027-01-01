@@ -13,6 +13,9 @@ export function getBackendOrigin(): string {
     return API_BASE
   }
   if (typeof window !== 'undefined') {
+    if (import.meta.env.VITE_RELAY_PORT) {
+      return `${window.location.protocol}//${window.location.hostname}:${import.meta.env.VITE_RELAY_PORT}`
+    }
     return window.location.port === '5173'
       ? `${window.location.protocol}//${window.location.hostname}:8000`
       : window.location.origin
@@ -25,7 +28,9 @@ export function getPublicIngestUrl(slug: string): string {
 }
 
 export function getDemoSinkUrl(mode: 'ok' | 'fail'): string {
-  return `${getBackendOrigin()}/api/demo/sink?mode=${mode}`
+  // In Compose, the worker reaches its own container on the internal port.
+  const origin = import.meta.env.VITE_RELAY_PORT ? 'http://127.0.0.1:8000' : getBackendOrigin()
+  return `${origin}/api/demo/sink?mode=${mode}`
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {

@@ -1,0 +1,77 @@
+name: Deploy Render
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: render-release
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    if: >-
+      vars.RENDER_CD_ENABLED == 'true' && github.ref == 'refs/heads/master' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+    steps:
+      - id: check
+        name: Require successful CI for this master commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA" =~ ^[a-f0-9]{40}$ ]]
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs"
+          gh api "$runs?branch=master&head_sha=$SHA&status=success" |
+            jq -e --arg sha "$SHA" --arg repo "$GITHUB_REPOSITORY" '
+              any(.workflow_runs[];
+                .head_sha == $sha and .head_branch == "master" and
+                .head_repository.full_name == $repo and .conclusion == "success" and
+                (.event == "push" or .event == "workflow_dispatch"))
+            ' >/dev/null || { echo "::error::No successful trusted CI run for $SHA"; exit 1; }
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+  staging:
+    needs: gate
+    environment: staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps: &release
+      - name: Refuse stale revisions after approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha)
+          [[ "$SHA" == "$head" ]] || { echo "::error::master has moved"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - name: Deploy exact revision, wait for live status and smoke test
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: python3 scripts/deploy_render.py
+
+  production:
+    needs: [gate, staging]
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps: *release
