@@ -14,6 +14,7 @@ def _make_engine(database_url: str):
 
     engine_kwargs: dict = {
         "echo": False,
+        "hide_parameters": True,
         "future": True,
         "connect_args": connect_args,
     }

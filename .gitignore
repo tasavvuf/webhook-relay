@@ -29,3 +29,6 @@ frontend/.vite/
 .idea/
 .neon
 node_modules/
+
+.relay/
+.ruff_cache/

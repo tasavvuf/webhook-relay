@@ -1,4 +1,7 @@
 from collections.abc import AsyncGenerator
+import asyncio
+import json
+import os
 from pathlib import Path
 from unittest.mock import patch
 import uuid
@@ -6,6 +9,7 @@ import uuid
 import httpx
 import pytest
 import pytest_asyncio
+from sqlalchemy.schema import CreateSchema
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -19,9 +23,18 @@ from app.security import compute_hmac_signature
 
 @pytest_asyncio.fixture
 async def test_env(tmp_path: Path):
-    """Provide an isolated SQLite DB, patched worker session maker, and ASGI client."""
-    db_file = tmp_path / "test_relay.db"
-    test_engine = _make_engine(f"sqlite+aiosqlite:///{db_file}")
+    """Isolate each test in a new file or a fresh schema in disposable Postgres."""
+    port = os.getenv("TEST_POSTGRES_PORT")
+    if port:
+        test_engine = _make_engine(
+            f"postgresql+asyncpg://relay:test@127.0.0.1:{int(port)}/relay_test"
+        )
+        schema = f"test_{uuid.uuid4().hex}"
+        async with test_engine.begin() as conn:
+            await conn.execute(CreateSchema(schema))
+        test_engine = test_engine.execution_options(schema_translate_map={None: schema})
+    else:
+        test_engine = _make_engine(f"sqlite+aiosqlite:///{tmp_path / 'test_relay.db'}")
     async with test_engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
 
@@ -42,7 +55,9 @@ async def test_env(tmp_path: Path):
 
     try:
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver"
+        ) as client:
             yield client, test_session_maker
     finally:
         database.async_session_maker = original_maker
@@ -194,7 +209,9 @@ async def test_invalid_hmac_rejected_and_inactive_404(test_env):
         )
         assert bad_sig.status_code == 401
 
-        unknown_slug = await client.post("/api/ingest/wh_doesnotexist", content=b'{"x":1}')
+        unknown_slug = await client.post(
+            "/api/ingest/wh_doesnotexist", content=b'{"x":1}'
+        )
         assert unknown_slug.status_code == 404
 
     assert not called
@@ -340,7 +357,7 @@ async def test_retry_backoff_and_manual_replay(test_env):
 
 
 @pytest.mark.asyncio
-async def test_timeout_failure_recording(test_env):
+async def test_timeout_failure_recording(test_env, caplog):
     client, _ = test_env
 
     ep_res = await client.post(
@@ -354,7 +371,7 @@ async def test_timeout_failure_recording(test_env):
     ep = ep_res.json()
 
     def timeout_handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ReadTimeout("timed out", request=request)
+        raise httpx.ReadTimeout("private timeout message", request=request)
 
     async def fake_sleep(_delay: float) -> None:
         return None
@@ -366,7 +383,10 @@ async def test_timeout_failure_recording(test_env):
         ingest_res = await client.post(
             f"/api/ingest/{ep['slug']}",
             content=b'{"slow":true}',
-            headers={"X-Idempotency-Key": "slow-1"},
+            headers={
+                "X-Idempotency-Key": "slow-1",
+                "Authorization": "private credentials",
+            },
         )
 
     assert ingest_res.status_code == 202
@@ -377,6 +397,18 @@ async def test_timeout_failure_recording(test_env):
     assert detail["attempts"] == 3
     assert detail["response_status"] is None
     assert "timed out" in detail["error_message"].lower()
+    logs = [json.loads(r.message) for r in caplog.records if r.name == "relay"]
+    trace = [r for r in logs if r["request_id"] == ingest_res.headers["X-Request-ID"]]
+    assert [r["attempt"] for r in trace if r["event"] == "delivery_attempt"] == [
+        1,
+        2,
+        3,
+    ]
+    assert [r["delay_seconds"] for r in trace if r["event"] == "retry"] == [2, 4]
+    assert trace[-1]["event"] == "failed" and trace[-1]["category"] == "timeout"
+    assert trace[0]["status"] == 202 and trace[0]["duration_ms"] >= 0
+    for value in ("private", "slow-1", "receiver.local", "please", ep["slug"]):
+        assert value not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -396,3 +428,35 @@ async def test_demo_sink_modes(test_env):
     assert fail_res.status_code == 500
     assert fail_res.json()["ok"] is False
 
+
+@pytest.mark.asyncio
+async def test_health(test_env):
+    client, _ = test_env
+    for path in ("/health/live", "/health/ready", "/health"):
+        response = await client.get(path)
+        assert response.status_code == 200
+        assert response.json()["status"] == "ok"
+        assert len(response.headers["X-Request-ID"]) == 32
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow", [True, False])
+async def test_database_outage(test_env, caplog, slow):
+    client, _ = test_env
+
+    async def unavailable(*args, **kwargs):
+        if slow:
+            await asyncio.sleep(10)
+        raise RuntimeError("sensitive database detail")
+
+    with (
+        patch.object(AsyncSession, "exec", unavailable),
+        patch("app.main.READY_TIMEOUT", 0.02),
+    ):
+        async with asyncio.timeout(1):
+            assert (await client.get("/health/live")).status_code == 200
+            for path in ("/health/ready", "/health"):
+                response = await client.get(path)
+                assert response.status_code == 503
+                assert response.json() == {"status": "unavailable"}
+    assert "sensitive database detail" not in caplog.text
